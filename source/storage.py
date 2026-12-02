@@ -17,11 +17,13 @@ ROOT = Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) el
 FIELDS = ['host_read_complete_ns', 'phase', 'attempt', 'phase_elapsed_s', 'valid', 'x_m', 'y_m', 'z_m', 'left_u_px', 'left_v_px', 'right_u_px', 'right_v_px', 'vertical_error_px', 'reason', 'disparity_px', 'left_radius_px', 'right_radius_px', 'left_aspect_ratio', 'right_aspect_ratio', 'diagnostic_image']
 FIELDS += ['relative_camera_x_m', 'relative_camera_y_m', 'relative_camera_z_m', 'display_absolute_x_m', 'display_absolute_y_m', 'display_absolute_z_m', 'display_relative_x_m', 'display_relative_y_m', 'display_relative_z_m']
 FIELDS += ['filtered_camera_x_m', 'filtered_camera_y_m', 'filtered_camera_z_m']
-FIELDS += ['environment_valid']
-DEFAULTS = {'language': 'en', 'camera_index': 0, 'trail_seconds': 10, 'record_video': False, 'reference_mm': 100, 'calibration': '', 'diagnostic_images': False, 'display_alignment': 'camera', 'depth_min_m': 0.2, 'depth_max_m': 3.0, 'stop_on_camera_motion': True}
+FIELDS += ['environment_valid','tracking_method','fp_action','fp_pose_json','fp_input_age_s','fp_metrics_json','phase_required_s']
+DEFAULTS = {'language': 'en', 'camera_index': 0, 'trail_seconds': 10, 'record_video': False, 'reference_mm': 100, 'calibration': '', 'diagnostic_images': False, 'display_alignment': 'camera', 'depth_min_m': 0.2, 'depth_max_m': 3.0, 'stop_on_camera_motion': True,'tracking_mode':'circle','fp_registration':''}
 
 from camera_setup import PROFILE
-DEFAULTS.update(PROFILE, calibration_profile=None, calibration_sha256=None, camera_actual=None)
+from rgbd import OPTIONS
+DEFAULTS.update(OPTIONS)
+DEFAULTS.update(PROFILE, camera_presets={}, calibration_profile=None, calibration_sha256=None, camera_actual=None)
 
 def write_json(path, value):
     path = Path(path)
@@ -56,8 +58,12 @@ def settings(path=None):
                 raise ValueError(tr('显示坐标设置无效'))
             if not isinstance(loaded.get('calibration', value['calibration']), str):
                 raise ValueError(tr('标定路径无效'))
+            if loaded.get('tracking_mode','circle') not in ('circle','fp') or not isinstance(loaded.get('fp_registration',''),str):
+                raise ValueError('Invalid object tracking setting')
             from camera_setup import profile
+            from rgbd import validate_controls
             profile(loaded)
+            validate_controls(loaded)
             value.update({k: v for k, v in loaded.items() if k in DEFAULTS})
         except (ValueError, TypeError) as error:
             backup = p.with_name('settings.invalid_' + datetime.now().strftime('%Y%m%d_%H%M%S_%f') + '.json')
@@ -79,7 +85,9 @@ def read_session(path):
     start = int(rows[0]['host_read_complete_ns'])
     result = []
     last = -1
-    filtering = OneEuro()
+    report_path = csv_path.parent / 'report.json'
+    filter_metadata = json.loads(report_path.read_text(encoding='utf-8')).get('denoise',{}) if report_path.exists() else {}
+    filtering = OneEuro(gap_reset_s=filter_metadata.get('gap_reset_s'))
     for row in rows:
         timestamp = int(row['host_read_complete_ns'])
         if timestamp < last:
@@ -87,7 +95,7 @@ def read_session(path):
         last = timestamp
         xyz = np.array([float(row[k]) if row[k] else np.nan for k in ['x_m', 'y_m', 'z_m']])
         valid = str(row['valid']).lower() in ('1', 'true') and bool(np.isfinite(xyz).all())
-        result.append({'t': (timestamp - start) / 1000000000.0, 'xyz': xyz if valid else np.full(3, np.nan), 'filtered_xyz': filtering.step(timestamp / 1000000000.0, xyz, valid), 'valid': valid, 'environment_valid': row.get('environment_valid', '1') not in ['0', 'false', 'False'], 'phase': row.get('phase', 'FREE'), 'attempt': int(row.get('attempt') or 1), 'reason': row.get('reason', '')})
+        result.append({'t': (timestamp - start) / 1000000000.0, 'xyz': xyz if valid else np.full(3, np.nan), 'filtered_xyz': filtering.step(timestamp / 1000000000.0, xyz, valid), 'valid': valid, 'environment_valid': row.get('environment_valid', '1') not in ['0', 'false', 'False'], 'phase': row.get('phase', 'FREE'), 'attempt': int(row.get('attempt') or 1), 'reason': row.get('reason', ''),'tracking_method':row.get('tracking_method','black_circle'),'phase_required_s':float(row.get('phase_required_s') or 5)})
     report_path = csv_path.parent / 'report.json'
     report = json.loads(report_path.read_text(encoding='utf-8')) if report_path.exists() else {}
     annotations_path = csv_path.parent / 'user_annotations.json'
@@ -95,26 +103,59 @@ def read_session(path):
         report['user_annotations'] = json.loads(annotations_path.read_text(encoding='utf-8'))
     return (result, report, csv_path.parent)
 
-def statistics(samples, reference_mm=100):
-    groups = {}
-    for name in ['A1', 'B', 'A2']:
-        rows = [s for s in samples if s['phase'] == name]
-        if not rows:
+def _stage_statistics(rows):
+    pts = np.asarray([sample['xyz'] for sample in rows
+                      if sample['valid'] and sample.get('environment_valid', True)])
+    duration = rows[-1]['t'] - rows[0]['t']
+    n = len(pts)
+    required = max(sample.get('phase_required_s', 5) for sample in rows)
+    result = dict(attempt=rows[0]['attempt'], valid=n, total=len(rows), duration_s=duration,
+                  accepted=n >= 20 and n / len(rows) >= .8 and duration >= required - .5)
+    if n:
+        result.update(median_xyz_m=np.median(pts, axis=0).tolist(),
+                      std_xyz_mm=(np.std(pts, axis=0) * 1000).tolist())
+    return result
+
+
+def _compare_stages(stages, reference_mm):
+    if all(stages.get(name, {}).get('accepted') for name in ('A1', 'B', 'A2')):
+        a, b, a2 = (np.array(stages[name]['median_xyz_m']) for name in ('A1', 'B', 'A2'))
+        distance = float(np.linalg.norm(b - a) * 1000)
+        return dict(measured_displacement_mm=distance,
+                    reference_displacement_mm=reference_mm,
+                    absolute_distance_error_mm=abs(distance - reference_mm),
+                    return_to_A_distance_mm=float(np.linalg.norm(a2 - a) * 1000))
+    return None
+
+
+def precision_rounds(samples, reference_mm=100):
+    """Session attempts count each phase independently, including in old CSVs."""
+    from itertools import groupby
+
+    rounds = []
+    stages = {}
+    retries = []
+    for (phase, _), group in groupby(samples, key=lambda row: (row['phase'], row['attempt'])):
+        if phase not in ('A1', 'B', 'A2'):
             continue
-        latest = max((s['attempt'] for s in rows))
-        rows = [s for s in rows if s['attempt'] == latest]
-        pts = np.array([s['xyz'] for s in rows if s['valid'] and s.get('environment_valid', True)])
-        n = len(pts)
-        duration = rows[-1]['t'] - rows[0]['t'] if rows else 0
-        groups[name] = {'valid': n, 'total': len(rows), 'attempt': latest, 'duration_s': duration, 'accepted': n >= 20 and n / len(rows) >= 0.8 and (duration >= 4.5)}
-        if n:
-            groups[name].update(median_xyz_m=np.median(pts, axis=0).tolist(), std_xyz_mm=(np.std(pts, axis=0) * 1000).tolist())
-    comparison = None
-    if all((groups.get(k, {}).get('accepted') for k in ['A1', 'B', 'A2'])):
-        a, b, a2 = [np.array(groups[k]['median_xyz_m']) for k in ['A1', 'B', 'A2']]
-        d = float(np.linalg.norm(b - a) * 1000)
-        comparison = {'measured_displacement_mm': d, 'reference_displacement_mm': reference_mm, 'absolute_distance_error_mm': abs(d - reference_mm), 'return_to_A_distance_mm': float(np.linalg.norm(a2 - a) * 1000)}
-    return (groups, comparison)
+        stage = _stage_statistics(list(group))
+        if phase == 'A1' and ('B' in stages or 'A2' in stages):
+            rounds.append((stages, retries))
+            stages, retries = {}, []
+        if phase in stages:
+            retries.append(dict(phase=phase, **stages[phase]))
+        stages[phase] = stage
+    if stages:
+        rounds.append((stages, retries))
+    return [dict(round=number, stages=stages, retries=retries,
+                 comparison=_compare_stages(stages, reference_mm))
+            for number, (stages, retries) in enumerate(rounds, 1)]
+
+
+def statistics(samples, reference_mm=100):
+    rounds = precision_rounds(samples, reference_mm)
+    return (rounds[-1]['stages'], rounds[-1]['comparison']) if rounds else ({}, None)
+
 
 class SessionWriter:
     """Bounded queue: disk failures/backpressure abort capture instead of silently dropping rows."""
@@ -125,14 +166,25 @@ class SessionWriter:
         self.path.mkdir(parents=True)
         shutil.copy2(calibration, self.path / 'calibration.npz')
         self.report = {'status': 'recording', 'created_at': datetime.now().astimezone().isoformat(), 'units': 'm', 'coordinate_frame': 'rectified_first_view_camera', 'timestamp_source': 'host read completion; not exposure time', 'marker': 'black planar circle image centroid approximation; not verified sphere centre', 'calibration_sha256': hashlib.sha256(Path(calibration).read_bytes()).hexdigest(), 'settings': dict(config), 'recorded_rows': 0, 'valid_rows': 0, 'reference_displacement_mm': config['reference_mm'], 'environment_reference': config.get('environment_reference'), 'environment_events': []}
+        if config.get('tracking_mode') == 'fp':
+            self.report['marker'] = 'FoundationPose fixed model bounding-box centre; coarse quality gated, not verified accuracy'
+            self.report['video_policy'] = 'FP variable-rate timestamped PNG sequence when recording enabled; not constant-FPS AVI'
+            self.report['pose_quality_policy'] = 'prototype gates: 30% coverage, 128 points, 50% spatial support; surface IoU >= .35, model/stereo-relative depth residual tolerance capped at .025m; occluder rejection; NOT accuracy certification'
+            from fp_runtime import registration_path
+            registration = registration_path(config['fp_registration'])
+            shutil.copy2(registration/'object.json',self.path/'object.json')
+            shutil.copy2(registration/'reference.npz',self.path/'object_reference.npz')
         from coordinates import CAMERA_TO_SCENE
         self.rotation = np.array(config.get('display_frame_metadata', {}).get('camera_to_display', CAMERA_TO_SCENE), dtype=float)
         self.origin = None
-        self.filter = OneEuro()
+        self.filter = OneEuro(gap_reset_s=2. if config.get('tracking_mode') == 'fp' else None)
         self.report['denoise'] = dict(PARAMETERS, raw_preserved=True, limitation='filtered estimate, not measured ground truth or intentional-motion classification')
+        self.report['denoise']['gap_reset_s'] = self.filter.gap_reset_s
         self.report['position_reference'] = {'policy': 'first valid measurement after start; fixed for entire session', 'origin_camera_m': None, 'origin_host_read_complete_ns': None, 'camera_to_display': self.rotation.tolist(), 'absolute_definition': 'rectified first camera optical origin; not surveyed laboratory position', 'relative_definition': 'R @ (camera_xyz - first_valid_camera_xyz)'}
         write_json(self.path / 'report.json', self.report)
-        self.q = queue.Queue(maxsize=512)
+        from rgbd import is_rgbd, color_mode
+        high = is_rgbd(config) and color_mode(config) != '640x480'
+        self.q = queue.Queue(maxsize=48 if high else 512)
         self.error = None
         self.thread = threading.Thread(target=self._run, name='session-writer', daemon=True)
         self.thread.start()
@@ -147,10 +199,13 @@ class SessionWriter:
                     if row is None:
                         break
                     if isinstance(row, tuple):
-                        if row[0] == 'environment_event':
-                            self.report['environment_events'].append(row[1])
+                        if row[0] in ('environment_event', 'fp_failure_event'):
+                            self.report.setdefault(row[0] + 's', []).append(row[1])
                             write_json(self.path / 'report.json', self.report)
                             continue
+                        if row[0] == 'depth':
+                            folder=self.path/'diagnostic_images';folder.mkdir(exist_ok=True)
+                            np.save(folder/row[1],row[2],allow_pickle=False);continue
                         _, name, image = row
                         import cv2
                         ok, encoded = cv2.imencode('.png', image)
@@ -214,8 +269,10 @@ class SessionWriter:
         self.report['ended_at'] = datetime.now().astimezone().isoformat()
         if self.report['recorded_rows']:
             samples, _, _ = read_session(self.path)
-            groups, comparison = statistics(samples, self.report['reference_displacement_mm'])
-            self.report.update(static_results=groups, reference_comparison=comparison)
+            rounds = precision_rounds(samples, self.report['reference_displacement_mm'])
+            last = rounds[-1] if rounds else dict(stages={}, comparison=None)
+            self.report.update(precision_rounds=rounds, static_results=last['stages'],
+                               reference_comparison=last['comparison'])
         write_json(self.path / 'report.json', self.report)
         if error:
             (self.path / 'error.txt').write_text(error, encoding='utf-8')

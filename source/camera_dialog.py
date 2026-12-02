@@ -92,11 +92,11 @@ class CameraSetupPage(QWidget):
         self.cols=QSpinBox();self.rows=QSpinBox()
         for w,v in [(self.cols,10),(self.rows,7)]:w.setRange(4,50);w.setValue(v);w.setFixedWidth(66)
         self.cellw=QDoubleSpinBox();self.cellh=QDoubleSpinBox()
-        for w in (self.cellw,self.cellh):w.setRange(0,500);w.setDecimals(2);w.setValue(0);w.setSpecialValueText(txt('请实测','Measure'));w.setFixedWidth(95)
+        for w in (self.cellw,self.cellh):w.setRange(0,500);w.setDecimals(2);w.setValue(0);w.setSpecialValueText(' ');w.setFixedWidth(95)
         self.board_fields=[self.cols,self.rows,self.cellw,self.cellh]
         for title,items in [(txt('方格数（列 × 行）','Squares (cols × rows)'),(self.cols,self.rows)),(txt('单格尺寸（宽 × 高，mm）','Cell size (width × height, mm)'),(self.cellw,self.cellh))]:
             group=QWidget();line=QHBoxLayout(group);line.setContentsMargins(0,0,0,0);line.setSpacing(5)
-            caption=QLabel(title);caption.setWordWrap(True);line.addWidget(caption);line.addWidget(items[0]);line.addWidget(QLabel('×'));line.addWidget(items[1]);r.addWidget(group)
+            caption=QLabel(title);caption.setWordWrap(False);line.addWidget(caption);line.addWidget(items[0]);line.addWidget(QLabel('×'));line.addWidget(items[1]);r.addWidget(group)
         r.addStretch();bl.addLayout(r)
         self.cols.setToolTip(txt('包括最外圈的黑白方格数量。例如10×7方格对应9×6内角点。','Count all squares, including the outer row: 10×7 squares = 9×6 inner corners.'))
         self.rows.setToolTip(self.cols.toolTip())
@@ -104,13 +104,13 @@ class CameraSetupPage(QWidget):
         self.guide_title=QLabel();self.guide_title.setStyleSheet('font-weight: 600; color: #245cb0;')
         self.guide=QLabel();self.guide.setWordWrap(True)
         self.guide_box=QWidget();self.guide_box.setStyleSheet('background: #edf3fc; border-radius: 8px;')
-        gl=QVBoxLayout(self.guide_box);gl.setContentsMargins(10,7,10,7);gl.setSpacing(3)
+        gl=QVBoxLayout(self.guide_box);gl.setContentsMargins(16,16,16,16);gl.setSpacing(10);self.guide_box.setMinimumHeight(135);self.guide.setStyleSheet('font-size:16px;color:#203954;');self.guide_title.setStyleSheet('font-size:17px;font-weight:600;color:#245cb0;')
         heading=QHBoxLayout();self.guide_title.setWordWrap(True);heading.addWidget(self.guide_title,1)
         self.count=QLabel();heading.addWidget(self.count)
         self.progress=QProgressBar();self.progress.setRange(0,30);self.progress.setTextVisible(False);self.progress.setFixedSize(70,6);heading.addWidget(self.progress)
-        gl.addLayout(heading);gl.addWidget(self.guide);bl.addWidget(self.guide_box)
+        gl.addLayout(heading);gl.addWidget(self.guide);bl.addWidget(self.guide_box,1)
         r=QHBoxLayout();self.take_btn=self.add_button(r,txt('采集一组','Capture pair'),self.take_pair);self.solve_btn=self.add_button(r,txt('计算并检查','Compute and check'),self.compute);self.reset_btn=self.add_button(r,txt('新建采集批次','New capture batch'),self.reset_batch);bl.addLayout(r)
-        bl.setAlignment(Qt.AlignTop);bl.setContentsMargins(10,8,10,8);bl.setSpacing(7)
+        bl.setContentsMargins(10,8,10,8);bl.setSpacing(7)
         self.update_guide()
         self.add_tab(board,txt('2 · 采集标定图','2 · Capture calibration'))
         results=QWidget();rl=QVBoxLayout(results);self.report=QPlainTextEdit();self.report.setReadOnly(True);self.report.setMinimumHeight(65);self.report.setMaximumHeight(115);rl.addWidget(self.report)
@@ -371,3 +371,7 @@ class CameraSetupPage(QWidget):
     def closeEvent(self,event):
         if not self.prepare_shutdown():event.ignore();return
         self.timer.stop();super().closeEvent(event)
+
+
+LegacyCameraSetupPage=CameraSetupPage
+from rgbd_setup import CameraSetupPage

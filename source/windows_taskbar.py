@@ -10,7 +10,7 @@ import uuid
 from pathlib import Path
 from PySide6.QtCore import QObject, QEvent, QTimer
 
-APP_ID = 'Siriy.StereoMotionMeasurement'
+APP_ID = 'StereoMotionMeasurement.App'
 _ICONS = {}  # HICONs must outlive every Qt window and every shell refresh.
 
 

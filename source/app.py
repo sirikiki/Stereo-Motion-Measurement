@@ -16,7 +16,7 @@ import pyqtgraph as pg
 from PySide6.QtCore import Qt, QTimer, QUrl, QSize
 from PySide6.QtGui import QFont, QDesktopServices, QKeySequence, QShortcut, QIcon
 from PySide6.QtWidgets import QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QCheckBox, QStackedWidget, QSplitter, QFrame, QListWidget, QListWidgetItem, QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView, QFormLayout, QSpinBox, QDoubleSpinBox, QComboBox, QLineEdit, QPlainTextEdit, QFileDialog, QMessageBox, QSlider, QScrollArea
-from storage import ROOT, settings, write_json, read_session, statistics
+from storage import ROOT, settings, write_json, read_session, precision_rounds
 from capture import CaptureWorker
 from widgets import CameraView, PlaneView, Trajectory, NoCellFocusDelegate, PositionSwitch
 from environment import EnvironmentWorker
@@ -90,7 +90,7 @@ def configure_windows_identity():
     if sys.platform != 'win32':
         return
     import ctypes
-    result = ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('Siriy.StereoMotionMeasurement')
+    result = ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('StereoMotionMeasurement.App')
     if result != 0:
         logging.warning('Windows app identity returned %s', result)
 
@@ -107,6 +107,8 @@ class Window(QMainWindow):
         self.last_session = None
         self.live = deque()
         self.last_packet = None
+        self._fp_last_sample_wall = 0
+        self.fp_measurement_packet=None
         self.detecting = False
         self.pending_start = False
         self.stopping_record = False
@@ -177,25 +179,31 @@ class Window(QMainWindow):
         self.sidebar = QFrame()
         self.sidebar.setObjectName('sidebar')
         self.sidebar.setFixedWidth(250)
-        side = QVBoxLayout(self.sidebar)
+        sidebar_content=QWidget()
+        sidebar_content.setStyleSheet('background: #edf1f7;')
+        side = QVBoxLayout(sidebar_content)
         side.setContentsMargins(14, 22, 14, 18)
         side.setSpacing(5)
         side.addWidget(label(tr('工作空间'), 'muted'))
         side.addSpacing(8)
         self.nav = []
-        self.page_ids = ['monitor', 'environment', 'curves', 'precision', 'records', 'replay', 'camera_setup', 'settings']
-        self.nav_icons = ['eye', 'planes', 'timer', 'percent', 'clipboard', 'play', 'camera', 'gear']
-        for i, name in enumerate([tr('监视'), tr('环境基准'), tr('时间曲线'), tr('精度验证'), tr('实验记录'), tr('数据回放'), tr('相机配置'), tr('设置')]):
+        self.page_ids = ['monitor', 'environment', 'curves', 'precision', 'records', 'replay', 'camera_setup', 'settings', 'objects']
+        self.nav_icons = ['eye', 'planes', 'timer', 'percent', 'clipboard', 'play', 'camera', 'gear', 'cube']
+        for i, name in enumerate([tr('监视'), tr('环境基准'), tr('时间曲线'), tr('精度验证'), tr('实验记录'), tr('数据回放'), tr('相机配置'), tr('设置'), tr('物体注册')]):
             b = button(name, lambda checked=False, n=self.page_ids[i]: self.navigate(n), 'nav')
             b.setCheckable(True)
             b.setIcon(icon(self.nav_icons[i]))
             b.setIconSize(QSize(19, 19))
             self.nav.append(b)
             side.addWidget(b)
-        side.addSpacing(22)
+        for idx in [0,1,6,8,2,3,4,5,7]:
+            side.removeWidget(self.nav[idx]);side.addWidget(self.nav[idx])
+        side.addSpacing(10)
         side.addWidget(label(tr('监视显示'), 'muted'))
         self.toggles = {}
-        for key, title in [('images', tr('双目影像')), ('trajectory', tr('三维轨迹')), ('xyz', tr('XYZ坐标')), ('markers', tr('检测标记'))]:
+        self.monitor_switch_pending = None
+        self.monitor_image_source = None
+        for key, title in [('images', tr('相机画面')), ('trajectory', tr('三维轨迹')), ('xyz', tr('XYZ坐标')), ('markers', tr('检测标记'))]:
             c = QPushButton(title)
             c.setCheckable(True)
             c.setChecked(True)
@@ -204,10 +212,17 @@ class Window(QMainWindow):
             c.toggled.connect(lambda checked, w=c: (w.setIcon(icon('eye' if checked else 'eye_closed')), self.apply_visibility()))
             self.toggles[key] = c
             side.addWidget(c)
+            if key == 'images':
+                self.image_layout = PositionSwitch((tr('左右双目'), tr('彩色＋深度')), False)
+                self.image_layout.setFixedSize(222, 32)
+                self.image_layout.changed.connect(self.monitor_image_choice_changed)
+                side.addWidget(self.image_layout)
         side.addStretch()
         side.addWidget(label(tr('黑圆标记 · 视觉测量'), 'muted'))
         side.addWidget(label(tr('球心与IMU功能后续接入'), 'muted'))
-        side.addWidget(label('A software made by Siri.y', 'muted'))
+        sidebar_box = QVBoxLayout(self.sidebar)
+        sidebar_box.setContentsMargins(0,0,0,0)
+        sidebar_box.addWidget(sidebar_content)
         body.addWidget(self.sidebar)
         self.pages = QStackedWidget()
         body.addWidget(self.pages, 1)
@@ -220,6 +235,15 @@ class Window(QMainWindow):
         self.make_replay()
         self.make_camera_setup()
         self.make_settings()
+        from object_registration import ObjectRegistration
+        self.object_registration = ObjectRegistration(self)
+        self.pages.addWidget(self.object_registration)
+        self.fp_sync_view = PositionSwitch(labels=(tr('实时画面'),tr('FP 测量画面')),initial=False)
+        self.fp_sync_view.isChecked=lambda:self.fp_sync_view.relative
+        self.fp_sync_view.setChecked=self.fp_sync_view.set_relative
+        self.fp_sync_view.setToolTip(tr('实时模式持续显示相机画面。测量模式同步显示近期推理帧和三维框；等待或丢失时自动恢复实时画面。'))
+        self.fp_measurement_packet=None
+        self.object_registration.display_options.addWidget(self.fp_sync_view)
         self.apply_display_frame()
         footer = QFrame()
         footer.setObjectName('footer')
@@ -239,6 +263,7 @@ class Window(QMainWindow):
         from windows_taskbar import TaskbarGuard
         self.taskbar_guard = TaskbarGuard(self, ROOT)
         QShortcut(QKeySequence('Escape'), self, activated=self.escape_view)
+        self.refresh_rgbd_labels()
         self.navigate('monitor')
         self.refresh_records()
         if self.config_warning:
@@ -271,18 +296,21 @@ class Window(QMainWindow):
         ib.setContentsMargins(0, 0, 0, 0)
         ib.setSpacing(12)
         self.cameras = []
+        self.camera_headers=[]
+        self.monitor_camera_panels=[]
         for i, title in enumerate([tr('左相机'), tr('右相机')]):
             panel, pb = card()
             pb.setContentsMargins(12, 10, 12, 10)
             head = QHBoxLayout()
-            head.addWidget(label(title))
+            header_label=label(title);head.addWidget(header_label)
+            self.camera_headers.append(header_label)
             head.addStretch()
-            head.addWidget(label(tr('校正画面'), 'muted'))
             pb.addLayout(head)
             camera = CameraView(title)
             camera.chosen.connect(lambda x, y, n=i: self.choose_target(n, x, y))
             pb.addWidget(camera, 1)
             self.cameras.append(camera)
+            self.monitor_camera_panels.append(panel)
             ib.addWidget(panel, 1)
         self.monitor_split.addWidget(self.images)
         self.trajectory = Trajectory()
@@ -367,9 +395,10 @@ class Window(QMainWindow):
         box.addLayout(mode_row)
         row = QHBoxLayout()
         self.env_cameras = []
+        self.env_camera_headers=[]
         for side, title in enumerate([tr('左相机'), tr('右相机')]):
             panel, pb = card()
-            pb.addWidget(label(title))
+            env_header=label(title);pb.addWidget(env_header);self.env_camera_headers.append(env_header)
             camera = PlaneView(title, side)
             camera.plane_chosen.connect(self.confirm_environment)
             camera.plane_hovered.connect(self.preview_environment_candidate)
@@ -480,6 +509,7 @@ class Window(QMainWindow):
             camera.draw_pending = True
         self.env_message.setText(tr('正在圈选区域及附近寻找可靠平面…'))
         payload = dict(payload, views=[v.copy() for v in self.last_packet['views']])
+        if self.last_packet.get('camera_source')=='orbbec':payload['rgbd_frame']=self.last_packet['rgbd_frame']
         self.env_worker.command('manual', payload)
 
     def manual_environment_result(self, result):
@@ -534,7 +564,11 @@ class Window(QMainWindow):
             self.environment_error(message)
             return False
         try:
-            self.env_worker = EnvironmentWorker(ROOT / self.config['calibration'])
+            from rgbd import is_rgbd
+            if is_rgbd(self.config):
+                from rgbd_environment import RGBDEnvironmentWorker
+                self.env_worker=RGBDEnvironmentWorker(ROOT/self.config['calibration'])
+            else:self.env_worker = EnvironmentWorker(ROOT / self.config['calibration'])
         except Exception as error:
             self.env_worker = None
             message = tr('环境分析启动失败：') + str(error)
@@ -693,6 +727,10 @@ class Window(QMainWindow):
         panel, pb = card()
         row = QHBoxLayout()
         row.addWidget(label(tr('参考位移')))
+        from object_registration import StepHelp
+        self.precision_help=StepHelp()
+        self.precision_help.help_text=tr('验证实际位移测量是否可信：用尺子或位移台确定A到B的距离，填入参考位移。开始检测并保持同一目标和朝向，在A处静止采集A1，移动到B静止采集B，再回A静止采集A2，每段约5秒。比较测得距离与参考距离、返回A的偏差及静止抖动。移动过程中不要采集静止段；不要改变相机、标定或环境基准。它不会自动校准，也不代表整个空间的精度。')
+        row.addWidget(self.precision_help)
         self.reference = QDoubleSpinBox()
         self.reference.setRange(10, 500)
         self.reference.setValue(self.config['reference_mm'])
@@ -706,7 +744,7 @@ class Window(QMainWindow):
         row.addStretch()
         row.addWidget(button(tr('载入历史CSV'), self.import_history))
         pb.addLayout(row)
-        self.phase_note = label(tr('实时验证：先开始检测并选好左右目标，再依次采集A1、B、A2。'), 'muted')
+        self.phase_note = label(tr('实时验证：先开始检测，锁定目标后依次采集 A1、B、A2。'), 'muted')
         self.phase_note.setWordWrap(True)
         pb.addWidget(self.phase_note)
         controls = QHBoxLayout()
@@ -719,8 +757,23 @@ class Window(QMainWindow):
         controls.addStretch()
         pb.addLayout(controls)
         box.addWidget(panel)
-        self.precision_table = table([tr('阶段'), tr('有效 / 总帧'), tr('X抖动 σ (mm)'), tr('Y抖动 σ (mm)'), tr('Z抖动 σ (mm)')])
-        box.addWidget(self.precision_table, 1)
+        content = QSplitter(Qt.Horizontal)
+        preview, preview_box = card()
+        preview_box.addWidget(label(tr('实时画面 · 点击选择黑圆')))
+        self.precision_cameras = []
+        for side in (0,1):
+            camera = CameraView(tr('实时彩色'))
+            camera.setMinimumSize(215, 140)
+            camera.chosen.connect(lambda x, y, side=side: self.choose_target(side,x,y))
+            camera.setVisible(side == 0 or self.config.get('camera_source') != 'orbbec')
+            preview_box.addWidget(camera,1)
+            self.precision_cameras.append(camera)
+        content.addWidget(preview)
+        self.precision_table = table([tr('轮次 / 阶段'), tr('有效 / 总帧'), tr('X抖动 σ (mm)'), tr('Y抖动 σ (mm)'), tr('Z抖动 σ (mm)')])
+        content.addWidget(self.precision_table)
+        content.setStretchFactor(0, 2)
+        content.setStretchFactor(1, 3)
+        box.addWidget(content, 1)
         self.precision_result = label(tr('等待A1、B、A2数据。'))
         self.precision_result.setWordWrap(True)
         box.addWidget(self.precision_result)
@@ -865,31 +918,51 @@ class Window(QMainWindow):
     def camera_configuration_text(self):
         from camera_setup import profile
         p = profile(self.config)
+        if p.get('camera_source')=='orbbec':return f"Orbbec RGB-D · {p['rgbd_mode']} · {p['rgbd_fps']} FPS"
         return f"#{p['camera_index']} · {p['camera_width']} × {p['camera_height']} · {p['camera_format']} · {p['camera_fps']} FPS · {p['camera_layout']}"
 
     def make_camera_setup(self):
         from camera_dialog import CameraSetupPage
-        widget,box=page(tr('相机配置'),tr('连接相机、采集标定图，或导入此设备的标定参数。'))
+        widget,box=page(tr('相机配置'),tr('选择相机输入，预览画面并保存匹配的测量参数。'))
         self.camera_setup=CameraSetupPage(self.config,self)
         self.camera_setup.can_access=lambda:self.worker is None and not self.camera_closing and not self.detecting and not self.pending_start
         self.camera_setup.applied.connect(self.apply_camera_configuration)
+        self.camera_setup.navigate_requested.connect(self.navigate)
         box.addWidget(self.camera_setup,1);self.pages.addWidget(widget)
 
     def configure_camera(self):
         self.navigate('camera_setup')
 
     def apply_camera_configuration(self,config):
-        if self.worker:return
+        if self.worker:return False
         if self.env_worker:
             self.env_worker.stop()
             if not self.env_worker.wait(3000):
-                self.show_error(tr('环境分析正在结束，请稍后重试。'));return
+                self.show_error(tr('环境分析正在结束，请稍后重试。'));return False
             self.env_worker=None
-        self.config.update(config);self.camera_index.setValue(self.config['camera_index'])
-        self.env_snapshot=None;self.environment_invalid=False
-        self.clear_environment();self.apply_display_frame()
+        from camera_setup import merge_camera_configuration
+        previous_source=self.config.get('camera_source','packed_uvc')
+        if config.get('camera_source',previous_source)!=previous_source:
+            bank=self.config.setdefault('camera_presets',{})
+            if not isinstance(bank,dict):
+                bank=self.config['camera_presets']={}
+            bank[previous_source]=merge_camera_configuration({},self.config)
+            bank[previous_source]['fp_registration']=self.config.get('fp_registration','')
+        before = self.config.get('calibration_sha256'),self.config.get('calibration_profile')
+        self.config.update(merge_camera_configuration(self.config,config))
+        after = self.config.get('calibration_sha256'),self.config.get('calibration_profile')
+        if before != after:
+            self.config['fp_registration'] = ''
+            self.env_snapshot=None
+            self.environment_invalid=False
+            self.clear_environment()
+            self.apply_display_frame()
+        self.refresh_rgbd_labels()
+        self.camera_index.setValue(self.config['camera_index'])
         self.camera_summary.setText(self.camera_configuration_text())
-        if self.save_settings():self.camera_setup.mark_saved(self.config)
+        if not self.save_settings(): return False
+        self.camera_setup.mark_saved(self.config)
+        return True
 
     def rotation_for_report(self, report):
         saved = report.get('environment_reference') or {}
@@ -1003,9 +1076,10 @@ class Window(QMainWindow):
         for camera in self.cameras:
             camera.markers = self.toggles['markers'].isChecked()
             camera.update()
+        self.image_layout.setEnabled(self.toggles['images'].isChecked() and self.monitor_switch_pending is None)
+        self.apply_monitor_panels()
         if self.last_packet and self.toggles['images'].isChecked():
-            for w, im, d in zip(self.cameras, self.last_packet['views'], self.last_packet['detections']):
-                w.set_frame(im, d)
+            self.draw_monitor_images(self.last_packet)
         any_panel = self.expanded or self.toggles['images'].isChecked() or self.toggles['trajectory'].isChecked()
         self.monitor_split.setVisible(any_panel)
         self.empty.setVisible(not any_panel)
@@ -1079,15 +1153,111 @@ class Window(QMainWindow):
         self.camera_button.setEnabled(False)
         self.start_btn.setEnabled(False)
         self.camera_index.setEnabled(False)
-        self.worker = CaptureWorker(self.config, auto_record=False)
+        from rgbd import is_rgbd
+        if is_rgbd(self.config):
+            from rgbd_capture import RGBDCaptureWorker
+            self.worker=RGBDCaptureWorker(self.config,auto_record=False)
+        else:self.worker = CaptureWorker(self.config, auto_record=False)
         self.worker.camera_opened.connect(self.preview_opened)
         self.worker.opened.connect(self.capture_opened)
         self.worker.recording_stopped.connect(self.recording_finished)
         self.worker.failed.connect(self.capture_failed)
         self.worker.phase_finished.connect(self.phase_done)
         self.worker.finished.connect(self.capture_finished)
+        self.refresh_rgbd_labels()
         self.worker.start()
         return True
+
+    def monitor_image_choice_changed(self, want_rgbd):
+        from rgbd import is_rgbd
+        current = is_rgbd(self.config)
+        self.image_layout.blockSignals(True)
+        self.image_layout.set_relative(current)
+        self.image_layout.blockSignals(False)
+        if want_rgbd == current or self.monitor_switch_pending is not None:
+            return
+        if self.detecting or self.pending_start or self.stopping_record:
+            self.status.setText(tr('请先停止检测并保存，再切换相机画面。'))
+            return
+        if self.camera_setup.has_work():
+            self.status.setText(tr('请先结束相机配置预览，再切换相机画面。'))
+            return
+        target = 'orbbec' if want_rgbd else 'packed_uvc'
+        if self.worker:
+            self.monitor_switch_pending = target
+            self.image_layout.setEnabled(False)
+            if not self.camera_closing:
+                self.toggle_camera()
+            return
+        self.activate_monitor_source(target)
+
+    def activate_monitor_source(self, target, reopen=False):
+        from camera_setup import merge_camera_configuration
+        from rgbd import OPTIONS
+        from camera_setup import PROFILE
+        bank = self.config.get('camera_presets', {})
+        bank = dict(bank) if isinstance(bank, dict) else {}
+        defaults = dict(OPTIONS if target=='orbbec' else PROFILE, camera_source=target)
+        defaults.update(calibration='',calibration_sha256=None,calibration_profile=None,camera_actual=None)
+        saved = bank.get(target,{})
+        if not isinstance(saved,dict): saved={}
+        candidate = merge_camera_configuration(defaults,saved)
+        self.config['camera_presets'] = bank
+        if not self.apply_camera_configuration(candidate):
+            self.apply_visibility()
+            return
+        self.config['fp_registration'] = saved.get('fp_registration','')
+        self.save_settings()
+        self.refresh_rgbd_labels()
+        self.apply_visibility()
+        if reopen:
+            self.open_camera()
+        elif not candidate.get('calibration'):
+            self.status.setText(tr('已切换画面，请在相机配置中验证此输入的测量参数。'))
+
+    def monitor_slots(self):
+        return (0,1)
+
+    def apply_monitor_panels(self):
+        shown=self.monitor_slots()
+        for index,panel in enumerate(self.monitor_camera_panels):
+            panel.setVisible(index in shown)
+
+    def draw_monitor_images(self, packet):
+        self.draw_tracking_images(self.cameras,self.monitor_slots(),packet,self.fp_sync_view.isChecked())
+
+    def draw_tracking_images(self, cameras, indices, packet, prefer_measurement):
+        from fp_display import select_tracking_images
+        views,detections,key=select_tracking_images(packet,self.fp_measurement_packet,prefer_measurement,time.perf_counter())
+        if key[0]=='measurement':
+            limits=self.fp_depth_display_range
+            crop=self.fp_depth_display_crop
+        else:
+            limits=packet.get('depth_display_range')
+            crop=packet.get('depth_display_crop')
+        for index in indices:
+            camera=cameras[index]
+            if key[1] is not None and getattr(camera,'_fp_display_key',None)==key:
+                continue
+            camera.set_frame(views[index],detections[index],depth_range=limits if index==1 else None,
+                             crop=crop if index==1 else None)
+            camera._fp_display_key=key
+
+    def refresh_rgbd_labels(self):
+        from rgbd import is_rgbd
+        rgbd=is_rgbd(self.config)
+        titles=[tr('彩色图像'),tr('深度图')] if rgbd else [tr('左相机'),tr('右相机')]
+        for label_,title in zip(self.camera_headers,titles):label_.setText(title)
+        for label_,title in zip(self.env_camera_headers,titles):label_.setText(title)
+        source = 'orbbec' if rgbd else 'packed_uvc'
+        if self.monitor_image_source != source:
+            self.monitor_image_source = source
+            self.image_layout.blockSignals(True)
+            self.image_layout.set_relative(rgbd)
+            self.image_layout.blockSignals(False)
+            self.apply_monitor_panels()
+        self.cameras[1].setCursor(Qt.ArrowCursor if rgbd else Qt.CrossCursor)
+        self.cameras[1].setToolTip(tr('黑色为当前缺测，暗色可能来自近期深度。斜纹为台面估算。') if rgbd else '')
 
     def preview_opened(self):
         self.camera_ready = True
@@ -1102,6 +1272,7 @@ class Window(QMainWindow):
     def start_capture(self):
         if self.detecting or self.pending_start or self.stopping_record or self.camera_closing:
             return
+        self.config['tracking_mode']=self.object_registration.mode.currentData()
         if any((camera.draw_pending for camera in self.env_cameras)):
             self.status.setText(tr('请等待手动基准验证完成后开始检测。'))
             return
@@ -1113,6 +1284,11 @@ class Window(QMainWindow):
         if not self.worker.metric_ready:
             self.show_error(tr('请先开启相机预览；实际尺寸和标定核对通过后才能检测。') + ' ' + self.worker.calibration_error)
             return
+        if self.config.get('tracking_mode') == 'fp':
+            from fp_runtime import registration_path
+            registered = self.config.get('fp_registration')
+            if not registered or not (registration_path(registered)/'object.json').is_file():
+                self.show_error(tr('请先在物体注册页面确认模型和轮廓。')); return
         self.pause_replay()
         self.navigate('monitor')
         self.live.clear()
@@ -1228,11 +1404,20 @@ class Window(QMainWindow):
         self.state.setText(tr('异常停止') if error else tr('停止'))
         self.status.setText(tr('相机已关闭 · 记录已保存') if self.last_session else tr('相机已关闭'))
         self.preserve_result()
-        for camera in self.cameras:
+        for camera in [*self.cameras, *self.precision_cameras]:
             camera.frame = None
             camera.detection = None
+            camera.depth_range = None
             camera.update()
         self.last_packet = None
+        self._fp_last_sample_wall = 0
+        self.fp_measurement_packet=None
+        target = self.monitor_switch_pending
+        self.monitor_switch_pending = None
+        if target is not None:
+            self.activate_monitor_source(target, reopen=True)
+            return
+        self.apply_visibility()
         if error:
             self.update_xyz(None)
             self.show_error(error)
@@ -1262,18 +1447,40 @@ class Window(QMainWindow):
         packet, samples = self.worker.take()
         self.live.extend(samples)
         if samples:
+            self._fp_last_sample_wall = time.perf_counter()
+        if samples:
             self.update_xyz(samples[-1])
         if packet:
             self.last_packet = packet
             if self.page_is('environment'):
-                for w, im in zip(self.env_cameras, packet['views']):
-                    w.set_frame(im)
+                for index, (w, im) in enumerate(zip(self.env_cameras, packet.get('environment_views',packet['views']))):
+                    limits = packet.get('depth_display_range') if index==1 else None
+                    if limits:
+                        h,w_pixels=packet['rgbd_frame']['depth_m'].shape
+                        if im.shape[:2]!=(h,w_pixels):
+                            import cv2
+                            im=cv2.resize(im,(w_pixels,h),interpolation=cv2.INTER_NEAREST)
+                    w.set_frame(im, depth_range=limits)
             if packet.get('metric_ready', False) and self.env_worker and (self.page_is('environment') or self.env_snapshot) and (time.perf_counter() - self.last_env_submit > 0.35):
                 self.last_env_submit = time.perf_counter()
-                self.env_worker.submit(packet['views'], packet.get('host_read_complete_ns', time.perf_counter_ns()))
+                if packet.get('camera_source')=='orbbec':self.env_worker.submit_rgbd(packet['rgbd_frame'])
+                else:self.env_worker.submit(packet.get('environment_views',packet['views']), packet.get('environment_ns',packet.get('host_read_complete_ns', time.perf_counter_ns())))
+            from fp_display import update_measurement_cache
+            previous = self.fp_measurement_packet
+            self.fp_measurement_packet=update_measurement_cache(previous,packet,time.perf_counter())
+            if self.fp_measurement_packet is not previous:
+                self.fp_depth_display_range = packet.get('measurement_depth_range')
+                self.fp_depth_display_crop = packet.get('measurement_depth_crop')
             if self.toggles['images'].isChecked() and self.page_is('monitor'):
-                for w, im, d in zip(self.cameras, packet['views'], packet['detections']):
-                    w.set_frame(im, d)
+                self.draw_monitor_images(packet)
+            if self.page_is('precision'):
+                rgbd = packet.get('camera_source') == 'orbbec'
+                self.precision_cameras[1].setVisible(not rgbd)
+                self.draw_tracking_images(self.precision_cameras,(0,) if rgbd else (0,1),packet,True)
+                if (samples and self.stage_busy and self.precision_source.currentIndex() == 0
+                        and now - getattr(self,'last_precision_poll',0) > .25):
+                    self.last_precision_poll = now
+                    self.update_precision()
             if packet['recording'] and self.detecting and (not self.stopping_record) and (not self.camera_closing):
                 self.state.setText(tr('环境基准失效 · 仅保存原始数据') if self.environment_invalid else tr('正在检测 · 已追踪') if packet['sample']['valid'] else tr('正在检测 · ') + {'marker_not_detected_in_both_views': tr('圆检测丢失，请检查遮挡或重新点选'), 'depth_outside_test_workspace': tr('超出设置测距范围'), 'epipolar_mismatch': tr('左右匹配未通过')}.get(packet['sample']['reason'], tr('无有效三维点')))
                 self.status.setText(tr('采集 {0:.1f} Hz   ·   有效三维 {1:.1f} Hz   ·   有效率 {2:.1%}   ·   自动保存中').format(packet['capture_hz'], packet['valid_hz'], packet['valid_ratio']))
@@ -1285,9 +1492,36 @@ class Window(QMainWindow):
                     self.status.setText(tr('请在左侧相机配置中核对设备并完成标定。') + ' ' + packet.get('calibration_error', ''))
                     return
                 selected = sum((d is not None for d in packet['detections']))
-                self.status.setText(tr('相机预览 {0:.1f} Hz · 目标已选 {1}/2 · 未记录实验').format(packet['capture_hz'], selected))
+                self.status.setText((tr('RGB-D预览 {0:.1f} Hz · 未记录实验').format(packet['capture_hz'])) if packet.get('camera_source')=='orbbec' else tr('相机预览 {0:.1f} Hz · 目标已选 {1}/2 · 未记录实验').format(packet['capture_hz'], selected))
+        if packet and packet.get('tracking_mode')=='fp' and packet.get('recording'):
+            if packet.get('inference_pending'):
+                recent=bool(self.live) and time.perf_counter()-self._fp_last_sample_wall<2.
+                self.state.setText(tr('FP 正在跟踪 · 模型包围框中心') if recent and self.live[-1]['valid'] else tr('正在定位 · 等待有效测量'))
+            else:
+                self.state.setText(tr('FP 正在跟踪 · 模型包围框中心') if packet['sample']['valid'] else tr('正在定位 · 等待有效测量'))
+        if packet and packet.get('recording'):
+            mode_label='FoundationPose' if packet.get('tracking_mode')=='fp' else tr('黑圆检测')
+            self.state.setText(mode_label+' · '+self.state.text())
+        if packet and packet.get('fp_status'):
+            self.status.setText(tr({'FP loading':'正在加载 FP 模型…','FP ready / locating object':'FP 已就绪，正在定位物体','fp_ok':'FP 正在跟踪 · 模型包围框中心','SKIP':'FP 正在核对输入，暂不输出位置','target_region_too_small':'FP 未定位到足够的物体区域，请保持原注册面可见','right_image_nearly_uniform':'右相机画面缺少有效内容，请检查遮挡','fp_surface_geometry_rejected':'FP 几何检查未通过，等待重新定位','fp_result_too_old':'FP 结果延迟过大，暂不输出当前位置','WARMING':'FP 正在核对输入，暂不输出位置'}.get(packet['fp_status'],packet['fp_status'])))
+            if samples and not samples[-1]['valid']:
+                self.update_xyz(None)
+            elif self.live and time.perf_counter()-self._fp_last_sample_wall > 2.:
+                self.update_xyz(None)
         if samples and self.page_is('monitor') and self.toggles['trajectory'].isChecked():
             self.trajectory.set_samples(list(self.live))
+
+        if packet and packet.get('fp_backend_error'):
+            self.update_xyz(None)
+            self.state.setText(tr('FP 后端已停止 · 相机仍在采集'))
+            self.status.setText(tr('停止检测后可重新启动 FP。已保存错误日志。'))
+            self.status.setToolTip(packet['fp_backend_error'])
+        elif packet:
+            self.status.setToolTip('')
+        if packet and packet.get('depth_empty') and not packet.get('fp_backend_error'):
+            self.update_xyz(None)
+            self.state.setText(tr('深度不可用 · 暂不输出XYZ'))
+            self.status.setText(tr('深度图为空：请移开镜头前近物，检查近距离保护或设备状态。'))
 
     def tick(self):
         self.poll_capture()
@@ -1347,13 +1581,13 @@ class Window(QMainWindow):
         if not self.worker or not self.detecting or self.stage_busy:
             return
         if not self.live or not self.live[-1]['valid']:
-            QMessageBox.information(self, tr('目标尚未有效追踪'), tr('请先在两侧画面点击黑圆，确认XYZ有效。'))
+            QMessageBox.information(self, tr('目标尚未有效追踪'), tr('请先确认目标正在有效追踪，且 XYZ 有效。'))
             return
         self.precision_source.setCurrentIndex(0)
         self.stage_busy = True
         self.worker.begin_phase(name)
         self.set_phase_enabled(False)
-        self.phase_note.setText(tr('正在记录 {0}，保持静止5秒；完成后会提示下一步。').format(name))
+        self.phase_note.setText(tr('正在记录 {0}，保持静止 {1} 秒；完成后会提示下一步。').format(name,self.worker.phase_seconds))
 
     def phase_done(self, name):
         self.stage_busy = False
@@ -1372,16 +1606,37 @@ class Window(QMainWindow):
         reference = self.reference.value()
         if history:
             reference = self.history_report.get('reference_displacement_mm', reference)
-        groups, comparison = statistics(samples, reference)
-        self.precision_table.setRowCount(len(groups))
-        for r, (name, g) in enumerate(groups.items()):
-            values = [name + (' ✓' if g['accepted'] else tr(' · 待检查')), f"{g['valid']} / {g['total']}"] + [f'{x:.3f}' for x in g.get('std_xyz_mm', [float('nan')] * 3)]
-            for c, v in enumerate(values):
-                self.precision_table.setItem(r, c, QTableWidgetItem(v))
-        if comparison:
-            self.precision_result.setText(tr('参考 {0:g} mm    →    实测 {1:.3f} mm\n绝对差 {2:.3f} mm    ·    返回A偏差 {3:.3f} mm').format(reference, comparison['measured_displacement_mm'], comparison['absolute_distance_error_mm'], comparison['return_to_A_distance_mm']))
-        else:
-            self.precision_result.setText(tr('等待有效的A1、B、A2数据。自由运动记录不生成静止位移误差。'))
+        rounds = precision_rounds(samples, reference)
+        values = []
+        for record in rounds:
+            number, stages, comparison = record['round'], record['stages'], record['comparison']
+            for name in ('A1', 'B', 'A2'):
+                if name not in stages:
+                    continue
+                g = stages[name]
+                name = tr('第 {0} 轮').format(number) + ' · ' + name
+                if g['accepted']:
+                    name += ' ✓'
+                values.append([name, f"{g['valid']} / {g['total']}",
+                               *[f'{x:.3f}' for x in g.get('std_xyz_mm', [float('nan')] * 3)]])
+            if comparison:
+                values.append([tr('第 {0} 轮结果').format(number),
+                               tr('实测 {0:.3f} mm').format(comparison['measured_displacement_mm']),
+                               tr('差 {0:.3f} mm').format(comparison['absolute_distance_error_mm']),
+                               tr('回位 {0:.3f} mm').format(comparison['return_to_A_distance_mm']), ''])
+        current_count = self.precision_table.rowCount()
+        self.precision_table.setRowCount(len(values))
+        for r, row in enumerate(values):
+            for c, value in enumerate(row):
+                item = self.precision_table.item(r, c)
+                if item is None:
+                    self.precision_table.setItem(r, c, QTableWidgetItem(value))
+                elif item.text() != value:
+                    item.setText(value)
+        if len(values) > current_count and not history:
+            self.precision_table.scrollToBottom()
+        self.precision_result.setText(tr('参考 {0:g} mm · 完成 A2 后再记录 A1 将追加下一轮。').format(reference)
+                                      if rounds else tr('等待有效的A1、B、A2数据。自由运动记录不生成静止位移误差。'))
 
     def refresh_records(self):
         if not hasattr(self, 'records_table'):
@@ -1610,6 +1865,8 @@ class Window(QMainWindow):
         return super().nativeEvent(event_type, message)
 
     def closeEvent(self, event):
+        if hasattr(self,'object_registration') and not self.object_registration.shutdown():
+            event.ignore();QTimer.singleShot(300,self.close);return
         if not self.camera_setup.prepare_shutdown():
             event.ignore();self.status.setText(tr('正在结束相机配置任务，请稍候。'));QTimer.singleShot(200,self.close);return
         if self.env_worker:
@@ -1634,14 +1891,22 @@ class Window(QMainWindow):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--smoke-test', action='store_true')
+    parser.add_argument('--fp-self-test', metavar='MANIFEST')
+    parser.add_argument('--rgbd-self-test',metavar='MANIFEST')
     args = parser.parse_args()
+    if args.rgbd_self_test:
+        from rgbd_selftest import run
+        sys.exit(run(args.rgbd_self_test))
+    if args.fp_self_test:
+        from fp_selftest import run
+        sys.exit(run(args.fp_self_test))
     (ROOT / 'logs').mkdir(parents=True, exist_ok=True)
     logging.basicConfig(filename=ROOT / 'logs/application.log', level=logging.INFO, encoding='utf-8', format='%(asctime)s %(levelname)s %(message)s')
     configure_windows_identity()
     QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
     app = QApplication(sys.argv)
     app.setApplicationName('Stereo Motion Measurement')
-    app.setOrganizationName('Siri.y')
+    app.setOrganizationName('Stereo Motion Measurement')
     app.setWindowIcon(application_icon())
     app.setFont(QFont('Microsoft YaHei', 10))
     app.setStyle('Fusion')

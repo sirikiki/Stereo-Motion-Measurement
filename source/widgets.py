@@ -2,7 +2,7 @@ from i18n import tr, set_language
 'Camera letterboxing and an interactive, gap-preserving OpenGL trajectory.'
 import numpy as np
 from PySide6.QtCore import Qt, QRectF, Signal, QPointF, Property, QPropertyAnimation, QEasingCurve
-from PySide6.QtGui import QColor, QImage, QPainter, QPen, QVector3D, QFont, QMatrix4x4, QPolygonF
+from PySide6.QtGui import QColor, QImage, QPainter, QPen, QVector3D, QFont, QMatrix4x4, QPolygonF, QLinearGradient
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QStyledItemDelegate, QStyleOptionViewItem, QStyle
 import pyqtgraph.opengl as gl
 from coordinates import to_scene, CAMERA_TO_SCENE, first_origin
@@ -62,17 +62,87 @@ class PositionSwitch(QWidget):
             super().keyPressEvent(e)
 
     def paintEvent(self, e):
+        self.paint_segments(int(self.relative))
+
+    def segment_rect(self, index):
+        width=self.width()/len(self.labels)
+        return QRectF(index*width,0,width,self.height())
+
+    def paint_segments(self, selected):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.setPen(Qt.NoPen)
         p.setBrush(QColor('#e7ecf4'))
         p.drawRoundedRect(QRectF(self.rect()), 10, 10)
-        half = self.width() / 2
+        lower=int(self._slide)
+        rect=self.segment_rect(lower)
+        if lower+1<len(self.labels):
+            advance=self._slide-lower
+            following=self.segment_rect(lower+1)
+            rect=QRectF(rect.x()+(following.x()-rect.x())*advance,0,
+                        rect.width()+(following.width()-rect.width())*advance,self.height())
         p.setBrush(QColor('#ffffff'))
-        p.drawRoundedRect(QRectF(3 + self._slide * half, 3, half - 6, self.height() - 6), 8, 8)
+        p.drawRoundedRect(rect.adjusted(3,3,-3,-3), 8, 8)
         for i, text in enumerate(self.labels):
-            p.setPen(QColor('#2464c2' if i == int(self.relative) else '#7c889b'))
-            p.drawText(QRectF(i * half, 0, half, self.height()), Qt.AlignCenter, text)
+            p.setPen(QColor('#2464c2' if i == selected else '#7c889b'))
+            p.drawText(self.segment_rect(i), Qt.AlignCenter, text)
+
+
+class OptionSwitch(PositionSwitch):
+    """The same capsule as the denoise switch, with two or more positions."""
+    currentIndexChanged = Signal(int)
+
+    def __init__(self, options):
+        self.options = options
+        super().__init__([label for label,_ in options], False)
+        font = self.fontMetrics()
+        widths=[max(59,font.horizontalAdvance(label)+30) for label,_ in options]
+        width=sum(widths)
+        self.edges=np.r_[0,np.cumsum(widths)]/width
+        self.setFixedSize(max(155,width),32)
+        self.segment = 0
+
+    def setCurrentIndex(self,index):
+        if not 0<=index<len(self.options) or index==self.segment:
+            return
+        self.segment=index
+        self.animation.stop()
+        self.animation.setStartValue(self._slide)
+        self.animation.setEndValue(float(index))
+        self.animation.start()
+        self.currentIndexChanged.emit(index)
+
+    def findData(self,value):
+        return next((i for i,(_,item) in enumerate(self.options) if item==value),-1)
+
+    def currentData(self):
+        return self.options[self.segment][1]
+
+    def currentText(self):
+        return self.options[self.segment][0]
+
+    def segment_rect(self,index):
+        left=self.edges[index]*self.width()
+        width=(self.edges[index+1]-self.edges[index])*self.width()
+        return QRectF(left,0,width,self.height())
+
+    def mousePressEvent(self,event):
+        if event.button()==Qt.LeftButton:
+            index=np.searchsorted(self.edges,event.position().x()/self.width(),side='right')-1
+            self.setCurrentIndex(min(len(self.options)-1,int(index)))
+
+    def keyPressEvent(self,event):
+        key=event.key()
+        if key in (Qt.Key_Left,Qt.Key_Right,Qt.Key_Space,Qt.Key_Return):
+            count=len(self.options)
+            delta=-1 if key==Qt.Key_Left else 1
+            self.setCurrentIndex((self.segment+delta)%count)
+        else:
+            QWidget.keyPressEvent(self,event)
+
+    def paintEvent(self,event):
+        self.paint_segments(self.segment)
+
 
 class CameraView(QWidget):
     chosen = Signal(float, float)
@@ -82,12 +152,17 @@ class CameraView(QWidget):
         self.name = name
         self.frame = None
         self.detection = None
+        self.depth_range = None
         self.markers = True
         self.frame_rect = QRectF()
         self.setMinimumSize(160, 140)
         self.setCursor(Qt.CrossCursor)
 
-    def set_frame(self, image, detection=None):
+    def set_frame(self, image, detection=None, depth_range=None, crop=None):
+        self.depth_range = depth_range
+        if crop is not None:
+            x0,y0,x1,y1 = crop
+            image = image[y0:y1,x0:x1]
         rgb = np.ascontiguousarray(image[:, :, ::-1])
         self.frame = QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0], QImage.Format_RGB888).copy()
         self.detection = detection
@@ -96,15 +171,27 @@ class CameraView(QWidget):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
         p.fillRect(self.rect(), QColor('#f4f6f9'))
         if self.frame is None:
             p.setPen(QColor('#8994a6'))
             p.drawText(self.rect(), Qt.AlignCenter, tr('等待相机画面'))
             return
-        scale = min(self.width() / self.frame.width(), self.height() / self.frame.height())
+        image_height = self.height()
+        scale = min(self.width() / self.frame.width(), image_height / self.frame.height())
         w, h = (self.frame.width() * scale, self.frame.height() * scale)
-        self.frame_rect = QRectF((self.width() - w) / 2, (self.height() - h) / 2, w, h)
+        self.frame_rect = QRectF((self.width() - w) / 2, (image_height - h) / 2, w, h)
         p.drawImage(self.frame_rect, self.frame)
+        if self.depth_range:
+            self.draw_depth_scale(p)
+        if self.markers and self.detection and 'box' in self.detection:
+            from fp_region import BOX_EDGES
+            points = self.detection['box']
+            p.setPen(QPen(QColor('#19b477'), 2))
+            for i,j in BOX_EDGES:
+                a,b = points[i],points[j]
+                p.drawLine(QPointF(self.frame_rect.left()+a[0]*scale,self.frame_rect.top()+a[1]*scale), QPointF(self.frame_rect.left()+b[0]*scale,self.frame_rect.top()+b[1]*scale))
+            return
         if self.markers and self.detection:
             x, y = self.detection['center']
             r = self.detection['radius_px'] * scale
@@ -114,6 +201,27 @@ class CameraView(QWidget):
             p.drawEllipse(QRectF(cx - r, cy - r, 2 * r, 2 * r))
             p.drawLine(int(cx - 5), int(cy), int(cx + 5), int(cy))
             p.drawLine(int(cx), int(cy - 5), int(cx), int(cy + 5))
+
+    def draw_depth_scale(self, painter):
+        # Black carries no distance. The color ramp is drawn from the same lookup.
+        from rgbd import depth_color
+        near, far = self.depth_range
+        width = min(126, self.frame_rect.width() * .36)
+        left = self.frame_rect.right()-width-8
+        top = self.frame_rect.bottom()-25
+        painter.fillRect(QRectF(left-4, top-3, width+8, 26), QColor(12, 21, 35, 180))
+        gradient = QLinearGradient(left, top, left+width, top)
+        values = np.linspace(near, far, 17, dtype=np.float32).reshape(1,-1)
+        for i, (b,g,r) in enumerate(depth_color(values, near, far)[0]):
+            gradient.setColorAt(i/16, QColor(int(r),int(g),int(b)))
+        painter.fillRect(QRectF(left, top, width, 5), gradient)
+        painter.setPen(QColor('#ffffff'))
+        font = painter.font()
+        font.setPixelSize(10)
+        painter.setFont(font)
+        text = QRectF(left, top+6, width, 14)
+        painter.drawText(text, Qt.AlignLeft | Qt.AlignVCenter, f'{near:.2f} m')
+        painter.drawText(text, Qt.AlignRight | Qt.AlignVCenter, f'{far:.2f} m')
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton and self.frame is not None and self.frame_rect.contains(event.position()):

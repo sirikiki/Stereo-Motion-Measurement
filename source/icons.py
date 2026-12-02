@@ -63,6 +63,9 @@ def icon(name, color='#61718a'):
             circle(6, 6, 2.5)
             circle(18, 18, 2.5)
             line(5, 20, 19, 4)
+        elif name == 'cube':
+            for a,b in [((12,2),(3,7)),((3,7),(3,17)),((3,17),(12,22)),((12,22),(21,17)),((21,17),(21,7)),((21,7),(12,2)),((3,7),(12,12)),((21,7),(12,12)),((12,12),(12,22))]:
+                line(*a,*b)
         elif name == 'clipboard':
             p.drawRoundedRect(QRectF(5, 4, 14, 18), 2, 2)
             p.drawRoundedRect(QRectF(9, 2, 6, 5), 1, 1)

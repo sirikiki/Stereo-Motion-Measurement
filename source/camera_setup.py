@@ -13,6 +13,8 @@ PROFILE = {'camera_index': 0, 'camera_backend': 'AUTO', 'camera_width': 1280, 'c
 
 
 def profile(config):
+    from rgbd import is_rgbd,rgbd_profile
+    if is_rgbd(config):return rgbd_profile(config)
     p = {k: config.get(k, v) for k, v in PROFILE.items()}
     if p['camera_backend'] not in ('DSHOW', 'MSMF', 'AUTO') or p['camera_layout'] not in ('sbs', 'tb'):
         raise ValueError('Unsupported camera backend or layout.')
@@ -278,3 +280,12 @@ def rectify_points(points,p,side,index):
     if hasattr(cv2,'undistortPointsIter'):
         return cv2.undistortPointsIter(*args,**options).reshape(-1,2)
     return cv2.undistortPoints(*args,**options).reshape(-1,2)
+
+
+def merge_camera_configuration(current, camera_result):
+    """Camera dialogs must not restore stale tracking/language/session options."""
+    from rgbd import OPTIONS
+    allowed=set(PROFILE)|set(OPTIONS)|{'calibration','calibration_profile','calibration_sha256','camera_actual'}
+    merged=dict(current)
+    merged.update({key:value for key,value in camera_result.items() if key in allowed})
+    return merged

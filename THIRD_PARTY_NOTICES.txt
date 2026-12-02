@@ -1,0 +1,9 @@
+Third-party components and corresponding source
+
+This application uses dynamically linked Qt, PySide6 and Shiboken 6.10.2 under the GNU Lesser General Public License version 3. See THIRD_PARTY_LICENSES. The bundled libraries are unmodified. Exact corresponding source:
+https://download.qt.io/archive/qt/6.10/6.10.2/single/qt-everywhere-src-6.10.2.tar.xz
+https://download.qt.io/official_releases/QtForPython/pyside6/PySide6-6.10.2-src/pyside-setup-everywhere-src-6.10.2.tar.xz
+
+You may replace those libraries with ABI-compatible modified builds. Close the app and replace the corresponding Qt DLLs and plugins and PySide6/Shiboken extension libraries in _internal, _internal/PySide6 and _internal/shiboken6. Use the Windows x64 ABI compatible with Python 3.11. The app applies no signature check to these libraries. The application source and build instructions are provided. Reverse engineering for debugging modifications to the LGPL components is permitted. See the supplied license texts.
+
+Other bundled dependencies retain their licenses in THIRD_PARTY_LICENSES and applicable package metadata. Orbbec SDK and FoundationPose are optional separately installed dependencies.

@@ -1,0 +1,17 @@
+Stereo Motion Measurement v0.3.0-preview.14
+Windows x64 portable preview
+
+Extract the entire ZIP into a writable folder. Launch Stereo Motion Measurement.exe with _internal beside it. Start in Camera setup and save calibration for your own camera.
+
+Packed UVC stereo: select the packed camera and layout. Create or import matching calibration and verify preview before saving. Use a black circular marker on a light backing.
+
+Orbbec RGB-D: get the Windows x64 SDK v1.10.37 from https://github.com/orbbec/OrbbecSDK/releases/tag/v1.10.37 . Put OrbbecSDK.dll and the accompanying runtime DLLs from that same SDK in an orbbec_sdk folder beside the application. Follow the vendor driver instructions for your camera. Select Orbbec RGB-D in Camera setup, read the device modes, verify, and save. High-resolution combinations require compatible device calibration.
+
+FoundationPose: set up a compatible NVIDIA GPU, WSL2 and the FoundationPose runtime using https://github.com/NVlabs/FoundationPose . In Object registration, enter the WSL distribution and Linux paths in the advanced runtime settings. Import and register your own object model.
+
+Measure against a known reference. Tabletop completion affects preview only. Rapid motion and occlusion can still interrupt pose tracking. Host-side processing age is not camera-to-screen latency.
+
+Source and build: install Python 3.11 x64, install requirements.txt with pip, and run python source/app.py. For the portable build, put MinGW-w64 gcc and g++ on PATH and run python build.py.
+
+中文快速上手
+完整解压后启动程序，进入「相机配置」为自己的设备建立或导入标定。拼接 UVC 双目可直接配置。Orbbec RGB-D 需从上面的官方地址获取 Windows x64 SDK v1.10.37，把对应 DLL 放进程序同级的 orbbec_sdk 文件夹。FoundationPose 需配置 NVIDIA GPU、WSL2 环境、模型并进行物体注册。台面补全只影响预览。

@@ -5,7 +5,10 @@ PARAMETERS = {'algorithm': 'one_euro_3d_speed_norm_v1', 'min_cutoff_hz': 2.5, 'b
 
 class OneEuro:
 
-    def __init__(self):
+    def __init__(self, gap_reset_s=None):
+        self.gap_reset_s = PARAMETERS['gap_reset_s'] if gap_reset_s is None else float(gap_reset_s)
+        if not np.isfinite(self.gap_reset_s) or self.gap_reset_s <= 0:
+            raise ValueError('Invalid filter gap reset')
         self.reset()
 
     def reset(self):
@@ -25,7 +28,7 @@ class OneEuro:
             self.reset()
             return np.full(3, np.nan)
         dt = time - self.time if self.time is not None else 0
-        if self.time is None or dt <= 0 or dt > PARAMETERS['gap_reset_s']:
+        if self.time is None or dt <= 0 or dt > self.gap_reset_s:
             self.velocity = np.zeros(3)
             self.value = point.copy()
         else:
