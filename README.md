@@ -6,7 +6,7 @@
 
 A Windows desktop application for tracking a black circular marker, visualizing its trajectory, and reviewing recorded measurements.
 
-![Source version](https://img.shields.io/badge/version-0.2.0-blue)
+![Version](https://img.shields.io/badge/version-0.2.0-blue)
 ![Platform](https://img.shields.io/badge/platform-Windows%2011-0078D6)
 ![Python](https://img.shields.io/badge/Python-3.11-3776AB)
 ![Interface](https://img.shields.io/badge/UI-PySide6-41CD52)
@@ -15,7 +15,7 @@ A Windows desktop application for tracking a black circular marker, visualizing 
 
 [Get started](#quick-start) · [Features](#features) · [Algorithms](#how-it-works) · [Data](#data-and-session-format) · [Roadmap](#roadmap)
 
-**Developer · Sirui Yang**
+**A software made by Siri.y**
 
 </div>
 
@@ -66,7 +66,7 @@ IMU development is separate from this desktop release. USB/BLE six-axis communic
 
 ### Portable Windows application
 
-1. Download the Windows x64 archive from [Releases](https://github.com/sirikiki/Stereo-Motion-Measurement/releases). The instructions below describe the v0.2.0 source tree. For a newer build, check the corresponding release notes.
+1. Download the v0.2.0 Windows x64 RAR from [Releases](https://github.com/sirikiki/Stereo-Motion-Measurement/releases).
 2. Extract the entire archive to a writable folder and open `Stereo Motion Measurement.exe`.
 3. Connect your stereo camera and open **Camera setup**. Check both views, then [create or import a calibration](#camera-setup-and-calibration-workflow). Click **Confirm and activate**, then **Save camera setup**.
 
@@ -260,9 +260,9 @@ The optional **One Euro** filter adjusts smoothing to the marker's 3D speed. Raw
 
 | Task | Method | Source |
 | --- | --- | --- |
-| Stereo calibration | Corner refinement, fixed-intrinsics stereo calibration and held-out checks | [`camera_setup.py`](source/camera_setup.py), [`camera_dialog.py`](source/camera_dialog.py) |
-| Marker detection | Local thresholding, shape and contrast checks | [`marker_tracking.py`](source/marker_tracking.py) |
-| 3D reconstruction | Rectification and triangulation | [`stereo_reconstruction.py`](source/stereo_reconstruction.py) |
+| Stereo calibration | Corner refinement, fixed-intrinsics stereo calibration and held-out checks | `camera_setup.py`, `camera_dialog.py` |
+| Marker detection | Local thresholding, shape and contrast checks | `marker_tracking.py` |
+| 3D reconstruction | Rectification and triangulation | `stereo_reconstruction.py` |
 | Plane references | StereoSGBM depth and robust plane fitting | `environment.py`, `plane_selection.py`, `plane_patches.py` |
 | Checkerboard assistance | Stereo corner matching and all-corner plane fitting | `board_reference.py` |
 | Camera movement | ORB feature matching and PnP with RANSAC | `environment.py` |
@@ -346,6 +346,16 @@ For a bug report, include the app version, camera model, actual frame size and t
 
 For a pull request, describe the change and how you tested it.
 
+## Support & get involved
+
+- ⭐ **Star** the repository to show your support.
+- 🍴 **Fork** it to experiment, customize, or contribute improvements.
+- 🐛 **Open an issue** with reproducible bugs or concrete feature requests.
+- 👀 **Watch** the repository for updates.
+- 💬 **Join Discussions** to ask questions, share your camera setup, and suggest ideas.
+
+Feedback from different cameras and real experiments is especially valuable to me!
+
 ## Acknowledgments and licensing
 
 - [OpenCV calibration and 3D geometry](https://docs.opencv.org/4.x/d9/d0c/group__calib3d.html): rectification, StereoSGBM, and triangulation.
@@ -355,3 +365,13 @@ For a pull request, describe the change and how you tested it.
 - [PyInstaller](https://pyinstaller.org/): portable Windows packaging.
 
 Developed with AI-assisted coding and debugging, hands-on experiments and user feedback. Third-party components retain their own licenses. The project license is pending.
+
+---
+
+<div align="center">
+
+**A software developed by Siri.y — and no, not *that* Siri on your iPhone :D**
+
+Built for experiments that can be inspected, replayed, and questioned.
+
+</div>
